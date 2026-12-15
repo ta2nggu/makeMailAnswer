@@ -5,7 +5,7 @@ let currentPage = 1;
 let totalMailCount = 0;
 let serverTotalCount = 0;
 let currentMaxCacheSize = 500;
-const limitPerPage = 10;
+const limitPerPage = 25;
 let isLoadingMore = false;
 let searchQuery = '';
 let searchDebounceTimeout = null;
@@ -259,10 +259,24 @@ function renderAddressBookList(filterKeyword = '') {
   lucide.createIcons();
 }
 
+function getDefaultCcList() {
+  try {
+    const saved = localStorage.getItem('mail_default_cc_list');
+    if (saved !== null) {
+      return saved.split(',').map(s => s.trim()).filter(Boolean);
+    }
+  } catch (e) {
+    console.warn('Failed to load default CC list', e);
+  }
+  return ['taeyoung@ilogen.com'];
+}
+
 function openAddressBookModal() {
   const modal = document.getElementById('modal-address-book');
   const searchInput = document.getElementById('input-search-contacts');
   if (searchInput) searchInput.value = '';
+  const defaultCcInput = document.getElementById('input-default-cc');
+  if (defaultCcInput) defaultCcInput.value = getDefaultCcList().join(', ');
   renderAddressBookList();
   if (modal) {
     modal.classList.remove('hidden');
@@ -558,7 +572,7 @@ document.addEventListener('DOMContentLoaded', () => {
       } catch (e) {
         console.warn('Failed to save mail_hide_system_notice', e);
       }
-      showToast(isHideSystemNotice ? '상태처리 자동 알림 메일을 숨겼습니다.' : '상태처리 자동 알림 메일을 다시 표시합니다.', 'info');
+      showToast(isHideSystemNotice ? '그룹웨어 자동 알림 메일(알림관리자)을 숨겼습니다.' : '그룹웨어 자동 알림 메일을 다시 표시합니다.', 'info');
       fetchEmails(false);
     });
   }
@@ -687,6 +701,22 @@ document.addEventListener('DOMContentLoaded', () => {
   if (inputSearchContacts) {
     inputSearchContacts.addEventListener('input', (e) => {
       renderAddressBookList(e.target.value);
+    });
+  }
+
+  const btnSaveDefaultCc = document.getElementById('btn-save-default-cc');
+  const inputDefaultCc = document.getElementById('input-default-cc');
+  if (btnSaveDefaultCc && inputDefaultCc) {
+    btnSaveDefaultCc.addEventListener('click', () => {
+      const list = inputDefaultCc.value.split(',').map(s => s.trim()).filter(Boolean);
+      const cleaned = list.join(', ');
+      try {
+        localStorage.setItem('mail_default_cc_list', cleaned);
+        inputDefaultCc.value = cleaned;
+        showToast(cleaned ? `기본 참조(CC)가 저장되었습니다: ${cleaned}` : '기본 참조(CC)가 비워졌습니다.', 'success');
+      } catch (e) {
+        showToast('기본 참조 저장에 실패했습니다.', 'error');
+      }
     });
   }
 });
@@ -1182,11 +1212,14 @@ function renderMailList(emails) {
     displayedEmails = displayedEmails.filter(email => !repliedSet.has(getMailKey(email)));
   }
 
-  // Apply Hide System Notice filter ([수신문서완료], [문서완료] 등 그룹웨어 자동 상태 메일)
+  // Apply Hide System Notice filter (알림관리자 및 [회람문서], [수신문서], [수신문서완료], [문서완료], [문서회수] 등 그룹웨어 자동 알림 메일)
   if (isHideSystemNotice) {
+    const noticePrefixes = ['[회람문서]', '[수신문서]', '[수신문서완료]', '[문서완료]', '[문서회수]'];
     displayedEmails = displayedEmails.filter(email => {
       const subj = (email.subject || '').trim();
-      return !subj.startsWith('[수신문서완료]') && !subj.startsWith('[문서완료]');
+      const from = (email.from || '').trim();
+      if (from.includes('알림관리자')) return false;
+      return !noticePrefixes.some(prefix => subj.startsWith(prefix));
     });
   }
 
@@ -1215,7 +1248,7 @@ function renderMailList(emails) {
       const activeFilters = [];
       if (isHideRead) activeFilters.push('읽은 메일 숨김');
       if (isHideReplied) activeFilters.push('회신 메일 숨김');
-      if (isHideSystemNotice) activeFilters.push('상태 메일 숨김');
+      if (isHideSystemNotice) activeFilters.push('알림 메일 숨김');
       emptySubMessage = `현재 [${activeFilters.join(', ')}] 필터가 켜져 있습니다.`;
     }
 
@@ -1269,9 +1302,11 @@ function renderMailList(emails) {
 
     const displaySender = email.from.split('<')[0].trim() || email.from;
     const displayDate = formatDate(email.date);
+    const displayUid = email.uniqueId ? `#${email.uniqueId}` : `#${email.id}`;
 
     item.innerHTML = `
       <div class="mail-item-header">
+        <span class="mail-id-badge" title="클릭하여 메일 ID(${displayUid}) 복사">${displayUid}</span>
         <span class="mail-sender" title="${email.from}">${displaySender}</span>
         <div class="mail-header-right">
           <span class="mail-date">${displayDate}</span>
@@ -1288,6 +1323,15 @@ function renderMailList(emails) {
       </div>
       <div class="mail-subject" title="${email.subject}">${email.subject}</div>
     `;
+
+    // Copy mail ID on badge click
+    const idBadge = item.querySelector('.mail-id-badge');
+    if (idBadge) {
+      idBadge.addEventListener('click', (e) => {
+        e.stopPropagation();
+        copyToClipboard(displayUid, `메일 ID (${displayUid})`);
+      });
+    }
 
     // Later toggle button on item
     const laterBadge = item.querySelector('.mail-status-later');
@@ -1433,6 +1477,20 @@ function updateHeaderSummaryBar(emailData) {
 
   summaryBadges.innerHTML = '';
 
+  // 0. Mail ID Badge (click to copy #uniqueId for LLM communication)
+  const detailUid = emailData.uniqueId ? `#${emailData.uniqueId}` : (emailData.id ? `#${emailData.id}` : '');
+  if (detailUid) {
+    const idSpan = document.createElement('span');
+    idSpan.className = 'summary-badge summary-id-badge copyable';
+    idSpan.title = `클릭하여 메일 ID(${detailUid}) 복사 (LLM/채팅에서 ${detailUid}로 참조 가능)`;
+    idSpan.innerHTML = `<i data-lucide="hash"></i> ${detailUid.replace(/^#/, '')}`;
+    idSpan.onclick = (e) => {
+      e.stopPropagation();
+      copyToClipboard(detailUid, `메일 ID (${detailUid})`);
+    };
+    summaryBadges.appendChild(idSpan);
+  }
+
   // 1. Date badge
   if (emailData.date) {
     const dateSpan = document.createElement('span');
@@ -1489,10 +1547,10 @@ function openNewMailCompose() {
   // Update prompt editor
   updateNewEmailPromptEditor();
 
-  // Pre-populate compose CC with default taeyoung@ilogen.com if empty
+  // Pre-populate compose CC with default CC list if empty
   const composeCc = document.getElementById('compose-cc');
   if (composeCc && !composeCc.value.trim()) {
-    composeCc.value = 'taeyoung@ilogen.com';
+    composeCc.value = getDefaultCcList().join(', ');
   }
 
   // Focus guide input
@@ -1524,7 +1582,7 @@ function applyReplyModeRecipients() {
   document.getElementById('draft-to').value = senderEmail;
 
   const defaultMyEmail = 'taeyoung@ilogen.com';
-  const ccList = [defaultMyEmail];
+  const ccList = [...getDefaultCcList()];
 
   if (currentReplyMode === 'reply-all') {
     // Collect all To and CC participants from original email, excluding myself and the sender (already in To)
@@ -1599,7 +1657,7 @@ async function selectEmail(id) {
   document.getElementById('draft-box').classList.add('disabled');
   document.getElementById('reply-guide').value = '';
   document.getElementById('draft-to').value = '';
-  document.getElementById('draft-cc').value = 'taeyoung@ilogen.com';
+  document.getElementById('draft-cc').value = getDefaultCcList().join(', ');
   document.getElementById('draft-subject').value = '';
   document.getElementById('draft-body').value = '';
   clearReplyAttachments();
@@ -2039,6 +2097,8 @@ async function sendChatMessage() {
       },
       body: JSON.stringify({
         originalEmail: {
+          id: selectedEmail.id,
+          uniqueId: selectedEmail.uniqueId || '',
           subject: selectedEmail.subject,
           from: selectedEmail.from,
           date: selectedEmail.date,
@@ -2058,6 +2118,12 @@ async function sendChatMessage() {
 
     if (!response.ok) {
       throw new Error(data.error || '답변 생성 중 에러가 발생했습니다.');
+    }
+
+    // Notify if referenced #ID emails were loaded into context
+    if (Array.isArray(data.referencedIds) && data.referencedIds.length > 0) {
+      const refStr = data.referencedIds.map(id => `#${id}`).join(', ');
+      showToast(`참고 메일 ${refStr} 내용을 불러와 답변에 반영했습니다.`, 'info');
     }
 
     // Append AI reply

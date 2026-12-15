@@ -57,7 +57,7 @@
       <div class="search-container" id="mail-search-container">
         <div class="search-box">
           <i data-lucide="search" class="search-icon"></i>
-          <input type="text" id="search-input" placeholder="메일 검색..." autocomplete="off">
+          <input type="text" id="search-input" placeholder="메일 검색 (제목, 보낸사람, #ID)..." autocomplete="off">
           <button id="btn-clear-search" class="btn-clear-search hidden" title="검색어 지우기">
             <i data-lucide="x"></i>
           </button>
@@ -94,9 +94,9 @@
             <i data-lucide="check-circle-2"></i>
             <span>회신 메일 숨김</span>
           </button>
-          <button type="button" id="btn-hide-system-notice" class="btn-filter-chip" title="그룹웨어 상태처리 메일([수신문서완료], [문서완료]) 숨기기">
-            <i data-lucide="file-check"></i>
-            <span>상태 메일 숨김</span>
+          <button type="button" id="btn-hide-system-notice" class="btn-filter-chip" title="그룹웨어 자동 알림 메일(알림관리자 / [회람문서], [수신문서], [수신문서완료], [문서완료], [문서회수]) 숨기기">
+            <i data-lucide="bell-off"></i>
+            <span>알림 메일 숨김</span>
           </button>
         </div>
       </div>
@@ -409,7 +409,7 @@
                 </div>
               </div>
               <div class="chat-input-row">
-                <input type="text" id="chat-input" placeholder="이 메일에 대해 궁금한 점을 질문해보세요..." autocomplete="off">
+                <input type="text" id="chat-input" placeholder="질문 입력 (#메일ID로 다른 메일 참조 가능, 예: #1563 비교해줘)..." autocomplete="off">
                 <button id="btn-chat-send" class="btn-chat-send">
                   <i data-lucide="send"></i>
                 </button>
@@ -704,6 +704,22 @@
       </div>
 
       <div class="address-book-body">
+        <!-- Default CC Settings -->
+        <div class="default-cc-box" style="background: rgba(99, 102, 241, 0.06); border: 1px solid rgba(99, 102, 241, 0.2); border-radius: 8px; padding: 0.65rem 0.75rem; margin-bottom: 0.75rem;">
+          <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 0.35rem;">
+            <span style="font-size: 0.78rem; font-weight: 600; color: #4338ca; display: flex; align-items: center; gap: 0.35rem;">
+              <i data-lucide="users" style="width: 14px; height: 14px;"></i> 기본 참조(CC) 자동 입력 설정
+            </span>
+            <span style="font-size: 0.68rem; color: var(--text-muted);">쉼표(,)로 여러 명 구분</span>
+          </div>
+          <div style="display: flex; gap: 0.4rem;">
+            <input type="text" id="input-default-cc" class="contact-input" style="flex: 1; font-size: 0.78rem;" placeholder="예: taeyoung@ilogen.com, junior@ilogen.com">
+            <button type="button" id="btn-save-default-cc" class="btn-add-contact" style="padding: 0.35rem 0.75rem; font-size: 0.78rem;">
+              <i data-lucide="save"></i> 저장
+            </button>
+          </div>
+        </div>
+
         <!-- New contact input form -->
         <form id="form-add-contact" class="contact-form">
           <div class="contact-form-inputs">

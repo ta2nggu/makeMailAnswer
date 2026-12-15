@@ -36,6 +36,79 @@ if (process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY !== 'your_gemini_ap
   genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
 }
 
+// Gemini 멀티 모델 Fallback + 503/429 자동 재시도 헬퍼
+const DEFAULT_GEMINI_FALLBACK_MODELS = [
+  'gemini-2.5-flash',
+  'gemini-2.5-flash-lite',
+  'gemini-3.5-flash-lite',
+  'gemini-3.5-flash',
+];
+
+function getGeminiModelChain() {
+  const primary = (process.env.GEMINI_MODEL || 'gemini-3.5-flash').trim();
+  const envFallbacks = (process.env.GEMINI_FALLBACK_MODELS || '')
+    .split(',')
+    .map(m => m.trim())
+    .filter(Boolean);
+  const fallbacks = envFallbacks.length > 0 ? envFallbacks : DEFAULT_GEMINI_FALLBACK_MODELS;
+  return [...new Set([primary, ...fallbacks])];
+}
+
+function isRetryableGeminiError(error) {
+  const msg = String(error?.message || error || '').toLowerCase();
+  const status = error?.status || error?.statusCode;
+  return (
+    [429, 500, 502, 503, 504, 404].includes(status) ||
+    /503|429|500|502|504|service unavailable|high demand|overloaded|resource_exhausted|too many requests|timeout|timed out|econnreset|fetch failed|not found/.test(msg)
+  );
+}
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function callGeminiWithFallback(taskFn, { modelOptions = {}, retriesPerModel = 1 } = {}) {
+  const models = getGeminiModelChain();
+  let lastError = null;
+
+  for (let i = 0; i < models.length; i++) {
+    const modelName = models[i];
+    const model = genAI.getGenerativeModel({ ...modelOptions, model: modelName });
+
+    for (let attempt = 0; attempt <= retriesPerModel; attempt++) {
+      try {
+        const result = await taskFn(model, modelName);
+        if (i > 0 || attempt > 0) {
+          console.log(`[Gemini Fallback] ✅ ${modelName} 성공 (시도 ${attempt + 1}회차)`);
+        }
+        return result;
+      } catch (err) {
+        lastError = err;
+        const msg = String(err?.message || err || '');
+        const isNotFound = /404|not found/i.test(msg);
+        const retryable = isRetryableGeminiError(err);
+
+        console.warn(`[Gemini] ⚠️ ${modelName} 실패 (시도 ${attempt + 1}/${retriesPerModel + 1}): ${msg}`);
+
+        if (!retryable) {
+          throw err;
+        }
+        if (isNotFound) {
+          break; // 모델 없음 에러는 재시도 없이 즉시 다음 모델로 전환
+        }
+        if (attempt < retriesPerModel) {
+          const delayMs = 1200 * (attempt + 1);
+          await sleep(delayMs);
+        }
+      }
+    }
+
+    if (i < models.length - 1) {
+      console.log(`[Gemini Fallback] 🔄 다음 대체 모델(${models[i + 1]})로 자동 전환합니다...`);
+    }
+  }
+
+  throw lastError;
+}
+
 // Helper to get POP3 credentials from environment
 const getPop3Config = () => {
   return {
@@ -376,11 +449,14 @@ app.get('/api/emails', async (req, res) => {
       });
     }
 
-    // Filter out groupware auto status notices if requested
+    // Filter out groupware auto alert notices if requested (알림관리자 / [회람문서], [수신문서], [수신문서완료], [문서완료], [문서회수])
     if (hideNotice) {
+      const noticePrefixes = ['[회람문서]', '[수신문서]', '[수신문서완료]', '[문서완료]', '[문서회수]'];
       filteredEmails = filteredEmails.filter(email => {
         const subj = (email.subject || '').trim();
-        return !subj.startsWith('[수신문서완료]') && !subj.startsWith('[문서완료]');
+        const from = (email.from || '').trim();
+        if (from.includes('알림관리자')) return false;
+        return !noticePrefixes.some(prefix => subj.startsWith(prefix));
       });
     }
 
@@ -394,9 +470,11 @@ app.get('/api/emails', async (req, res) => {
     }
 
     if (search) {
+      const searchNoHash = search.replace(/^#/, '');
       filteredEmails = filteredEmails.filter(email => 
         (email.subject && email.subject.toLowerCase().includes(search)) || 
-        (email.from && email.from.toLowerCase().includes(search))
+        (email.from && email.from.toLowerCase().includes(search)) ||
+        (email.uniqueId && email.uniqueId.toLowerCase().includes(searchNoHash))
       );
     }
 
@@ -422,6 +500,189 @@ app.get('/api/emails', async (req, res) => {
 
 // In-memory or temporary store for email attachments
 const emailAttachmentsCache = {};
+
+// Helper: Fetch full email details by persistent uniqueId (local .eml archive first, then POP3)
+async function getEmailByUid(uid) {
+  const cleanUid = String(uid || '').replace(/^#/, '').trim();
+  if (!cleanUid) return null;
+
+  // Find current POP3 msgNum if mapped
+  let msgNum = null;
+  for (const [num, mappedUid] of Object.entries(msgNumToUidMap)) {
+    if (String(mappedUid) === cleanUid) {
+      msgNum = parseInt(num, 10);
+      break;
+    }
+  }
+
+  // 1) Try local .eml archive first (fast & works even if deleted from server)
+  const archivedPath = findArchivedEmlPath(cleanUid);
+  if (archivedPath && fs.existsSync(archivedPath)) {
+    try {
+      const rawMail = fs.readFileSync(archivedPath, 'utf8');
+      const parsed = await simpleParser(rawMail);
+      const attachments = (parsed.attachments || []).map((att, index) => ({
+        id: index,
+        filename: att.filename || `attachment_${index + 1}`,
+        contentType: att.contentType,
+        size: att.size || (att.content ? att.content.length : 0),
+      }));
+      if (msgNum && parsed.attachments && parsed.attachments.length > 0) {
+        emailAttachmentsCache[msgNum] = parsed.attachments;
+      }
+      return {
+        id: msgNum,
+        uniqueId: cleanUid,
+        subject: parsed.subject || '(No Subject)',
+        from: parsed.from ? parsed.from.text : 'Unknown',
+        to: parsed.to ? parsed.to.text : 'Unknown',
+        cc: parsed.cc ? parsed.cc.text : '',
+        date: parsed.date ? parsed.date.toISOString() : new Date().toISOString(),
+        text: parsed.text || '',
+        html: parsed.html || parsed.text || '',
+        attachments,
+        emlPath: archivedPath,
+        source: 'archive'
+      };
+    } catch (err) {
+      console.error(`[UID Lookup] Failed to parse archived .eml for #${cleanUid}:`, err);
+    }
+  }
+
+  // 2) Ensure msgNumToUidMap is populated if empty
+  if (!msgNum && Object.keys(msgNumToUidMap).length === 0) {
+    try {
+      await syncMailbox(false);
+      for (const [num, mappedUid] of Object.entries(msgNumToUidMap)) {
+        if (String(mappedUid) === cleanUid) {
+          msgNum = parseInt(num, 10);
+          break;
+        }
+      }
+    } catch (err) {
+      console.error(`[UID Lookup] Failed to sync mailbox for #${cleanUid}:`, err);
+    }
+  }
+
+  // 3) Fetch from POP3 server if msgNum exists
+  if (msgNum) {
+    return await runWithPop3Lock(async () => {
+      const config = getPop3Config();
+      if (!config.user || !config.password) {
+        throw new Error('Mail credentials are not configured in .env file.');
+      }
+      const client = new POP3Client(config);
+      await client.connect();
+      await client.login();
+      const rawMail = await client.getMail(msgNum);
+      const parsed = await simpleParser(rawMail);
+      await client.quit();
+
+      const emlPath = saveMailToArchive(rawMail, cleanUid, parsed.date, parsed.subject);
+      const attachments = (parsed.attachments || []).map((att, index) => ({
+        id: index,
+        filename: att.filename || `attachment_${index + 1}`,
+        contentType: att.contentType,
+        size: att.size || (att.content ? att.content.length : 0),
+      }));
+      if (parsed.attachments && parsed.attachments.length > 0) {
+        emailAttachmentsCache[msgNum] = parsed.attachments;
+      }
+      return {
+        id: msgNum,
+        uniqueId: cleanUid,
+        subject: parsed.subject || '(No Subject)',
+        from: parsed.from ? parsed.from.text : 'Unknown',
+        to: parsed.to ? parsed.to.text : 'Unknown',
+        cc: parsed.cc ? parsed.cc.text : '',
+        date: parsed.date ? parsed.date.toISOString() : new Date().toISOString(),
+        text: parsed.text || '',
+        html: parsed.html || parsed.text || '',
+        attachments,
+        emlPath: emlPath || '',
+        source: 'pop3'
+      };
+    });
+  }
+
+  // 4) Header-only fallback from mail_cache.json
+  if (emailCache[cleanUid]) {
+    const c = emailCache[cleanUid];
+    return {
+      id: null,
+      uniqueId: cleanUid,
+      subject: c.subject || '(No Subject)',
+      from: c.from || 'Unknown',
+      to: '',
+      cc: '',
+      date: c.date || '',
+      text: '(서버에서 삭제되었거나 로컬 아카이브가 없어 헤더 정보만 확인 가능합니다.)',
+      html: '',
+      attachments: [],
+      emlPath: '',
+      source: 'cache-header'
+    };
+  }
+
+  return null;
+}
+
+// Helper: Extract #ID mentions (e.g., #1563) and build LLM reference context
+async function resolveMentionedEmailsContext(inputText, excludeUid = '') {
+  if (!inputText || typeof inputText !== 'string') {
+    return { contextBlock: '', referencedIds: [] };
+  }
+  const matches = [...inputText.matchAll(/#(\d{2,10})\b/g)];
+  const uniqueUids = [...new Set(matches.map(m => m[1]))]
+    .filter(uid => uid !== String(excludeUid || ''))
+    .slice(0, 5);
+
+  if (uniqueUids.length === 0) {
+    return { contextBlock: '', referencedIds: [] };
+  }
+
+  const blocks = [];
+  const referencedIds = [];
+  for (const uid of uniqueUids) {
+    try {
+      const mail = await getEmailByUid(uid);
+      if (mail) {
+        const bodyText = (mail.text || mail.html || '').slice(0, 6000);
+        blocks.push(
+          `[Referenced Email #${mail.uniqueId}]\n` +
+          `From: ${mail.from}\n` +
+          `To: ${mail.to || ''}\n` +
+          `Date: ${mail.date}\n` +
+          `Subject: ${mail.subject}\n` +
+          `Body:\n${bodyText}`
+        );
+        referencedIds.push(mail.uniqueId);
+      }
+    } catch (err) {
+      console.error(`[AI Mention] Failed to resolve #${uid}:`, err);
+    }
+  }
+
+  const contextBlock = blocks.length > 0
+    ? `\n\n=== Referenced Emails (사용자가 #ID로 언급한 참고 메일) ===\n` + blocks.join('\n\n---\n\n') + `\n=== End of Referenced Emails ===\n`
+    : '';
+
+  return { contextBlock, referencedIds };
+}
+
+// API: Get detailed email by persistent uniqueId (for LLM/CLI/UI lookup)
+app.get('/api/emails/uid/:uid', async (req, res) => {
+  try {
+    const data = await getEmailByUid(req.params.uid);
+    if (!data) {
+      return res.status(404).json({ error: `Email #${req.params.uid} not found.` });
+    }
+    res.json(data);
+  } catch (error) {
+    console.error('UID Detail Error:', error);
+    res.status(500).json({ error: `Failed to fetch email by UID: ${error.message}` });
+  }
+});
 
 // API: Get detailed email body
 app.get('/api/emails/:id', async (req, res) => {
@@ -774,8 +1035,6 @@ app.post('/api/generate-reply', async (req, res) => {
   }
 
   try {
-    const model = genAI.getGenerativeModel({ model: process.env.GEMINI_MODEL || 'gemini-3.5-flash' });
-
     let prompt = customPrompt;
     if (!prompt) {
       prompt = `
@@ -798,6 +1057,7 @@ CRITICAL INSTRUCTIONS (엄격한 작성 지침):
    - Do not assume a specific recipient unless indicated in [User's Reply Instruction/Keywords]. Keep the tone versatile and professional.
 
 [Original Email Header]
+ID: #${originalEmail.uniqueId || originalEmail.id || ''}
 From: ${originalEmail.from}
 Subject: ${originalEmail.subject}
 Date: ${originalEmail.date}
@@ -827,7 +1087,15 @@ Instructions:
 `;
     }
 
-    const result = await model.generateContent(prompt);
+    const { contextBlock, referencedIds } = await resolveMentionedEmailsContext(
+      `${replyGuide || ''} ${customPrompt || ''}`,
+      originalEmail ? originalEmail.uniqueId : ''
+    );
+    if (contextBlock) {
+      prompt += contextBlock;
+    }
+
+    const result = await callGeminiWithFallback((model) => model.generateContent(prompt));
     const response = await result.response;
     let text = response.text().trim();
 
@@ -843,6 +1111,9 @@ Instructions:
     text = text.trim();
 
     const replyData = JSON.parse(text);
+    if (referencedIds.length > 0) {
+      replyData.referencedIds = referencedIds;
+    }
     res.json(replyData);
   } catch (error) {
     console.error('Gemini API Error:', error);
@@ -863,8 +1134,6 @@ app.post('/api/generate-new-mail', async (req, res) => {
   }
 
   try {
-    const model = genAI.getGenerativeModel({ model: process.env.GEMINI_MODEL || 'gemini-3.5-flash' });
-
     let prompt = customPrompt;
     if (!prompt) {
       prompt = `
@@ -902,7 +1171,14 @@ Instructions:
 `;
     }
 
-    const result = await model.generateContent(prompt);
+    const { contextBlock, referencedIds } = await resolveMentionedEmailsContext(
+      `${subjectHint || ''} ${mailContentGuide || ''} ${customPrompt || ''}`
+    );
+    if (contextBlock) {
+      prompt += contextBlock;
+    }
+
+    const result = await callGeminiWithFallback((model) => model.generateContent(prompt));
     const response = await result.response;
     let text = response.text().trim();
 
@@ -918,6 +1194,9 @@ Instructions:
     text = text.trim();
 
     const mailData = JSON.parse(text);
+    if (referencedIds.length > 0) {
+      mailData.referencedIds = referencedIds;
+    }
     res.json(mailData);
   } catch (error) {
     console.error('Gemini New Mail API Error:', error);
@@ -938,27 +1217,34 @@ app.post('/api/mail-chat', async (req, res) => {
   }
 
   try {
-    const model = genAI.getGenerativeModel({
-      model: process.env.GEMINI_MODEL || 'gemini-3.5-flash',
-      systemInstruction: `당신은 사용자가 수신한 비즈니스 이메일을 분석하고 설명해주는 친절한 AI 조수입니다. 
-다음은 분석할 이메일 정보입니다:
+    const { contextBlock, referencedIds } = await resolveMentionedEmailsContext(
+      message,
+      originalEmail ? originalEmail.uniqueId : ''
+    );
+
+    const systemInstruction = `당신은 사용자가 수신한 비즈니스 이메일을 분석하고 설명해주는 친절한 AI 조수입니다. 
+다음은 현재 선택된 이메일 정보입니다:
+메일 ID: #${originalEmail.uniqueId || originalEmail.id || ''}
 보낸 사람: ${originalEmail.from}
 제목: ${originalEmail.subject}
 날짜: ${originalEmail.date}
 본문:
 ${originalEmail.text || originalEmail.html}
 
-사용자가 이 메일의 문맥, 의도, 어려운 비즈니스 용어, 제안된 일정, 조치 필요 사항 등에 대해 질문하면 정확하고 이해하기 쉽게 설명해 주세요. 항상 공손하고 명확한 비즈니스 톤으로 한국어로 응답하세요.`,
-    });
+사용자가 이 메일의 문맥, 의도, 어려운 비즈니스 용어, 제안된 일정, 조치 필요 사항 등에 대해 질문하거나 다른 메일(#ID)과 비교/참조를 요청하면 정확하고 이해하기 쉽게 설명해 주세요. 항상 공손하고 명확한 비즈니스 톤으로 한국어로 응답하세요.`;
 
-    const chat = model.startChat({
-      history: history || [],
-    });
+    const enrichedMessage = contextBlock ? `${message}${contextBlock}` : message;
 
-    const result = await chat.sendMessage(message);
+    const result = await callGeminiWithFallback(
+      (model) => {
+        const chat = model.startChat({ history: history || [] });
+        return chat.sendMessage(enrichedMessage);
+      },
+      { modelOptions: { systemInstruction } }
+    );
     const replyText = result.response.text();
 
-    res.json({ reply: replyText });
+    res.json({ reply: replyText, referencedIds });
   } catch (error) {
     console.error('Gemini Chat Error:', error);
     res.status(500).json({ error: `AI Chat Error: ${error.message}` });
@@ -978,8 +1264,6 @@ app.post('/api/generate-messenger-reply', async (req, res) => {
   }
 
   try {
-    const model = genAI.getGenerativeModel({ model: process.env.GEMINI_MODEL || 'gemini-3.5-flash' });
-
     let prompt = customPrompt;
     if (!prompt) {
       prompt = `
@@ -1025,7 +1309,7 @@ ${keywords || '(특별히 지정된 키워드 없음. 대화 맥락에 따라 �
 `;
     }
 
-    const result = await model.generateContent(prompt);
+    const result = await callGeminiWithFallback((model) => model.generateContent(prompt));
     const response = await result.response;
     let text = response.text().trim();
 
