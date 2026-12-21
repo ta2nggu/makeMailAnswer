@@ -121,6 +121,28 @@ const getPop3Config = () => {
 
 const fs = require('fs');
 const CACHE_FILE = path.join(__dirname, 'mail_cache.json');
+const USER_DATA_FILE = path.join(__dirname, 'user_data.json');
+
+function loadUserData() {
+  try {
+    if (fs.existsSync(USER_DATA_FILE)) {
+      return JSON.parse(fs.readFileSync(USER_DATA_FILE, 'utf8'));
+    }
+  } catch (err) {
+    console.error('Failed to load user_data.json:', err);
+  }
+  return {};
+}
+
+function saveUserData(data) {
+  try {
+    fs.writeFileSync(USER_DATA_FILE, JSON.stringify(data, null, 2), 'utf8');
+    return true;
+  } catch (err) {
+    console.error('Failed to save user_data.json:', err);
+    return false;
+  }
+}
 const ARCHIVE_DIR = path.join(__dirname, 'mail_archive');
 if (!fs.existsSync(ARCHIVE_DIR)) {
   fs.mkdirSync(ARCHIVE_DIR, { recursive: true });
@@ -1497,6 +1519,25 @@ const handleSendEmail = async (req, res) => {
     res.status(500).json({ error: `SMTP Send Error: ${error.message}` });
   }
 };
+
+// API: Persistent User Data (replaces browser-only localStorage)
+app.get('/api/user-data', (req, res) => {
+  res.json(loadUserData());
+});
+
+app.post('/api/user-data', (req, res) => {
+  const incoming = req.body;
+  if (!incoming || typeof incoming !== 'object') {
+    return res.status(400).json({ error: 'Invalid payload' });
+  }
+  const current = loadUserData();
+  const updated = { ...current, ...incoming };
+  if (saveUserData(updated)) {
+    res.json({ success: true, data: updated });
+  } else {
+    res.status(500).json({ error: 'Failed to save user data' });
+  }
+});
 
 app.post('/api/send-reply', handleSendEmail);
 app.post('/api/send-mail', handleSendEmail);

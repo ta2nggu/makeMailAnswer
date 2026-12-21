@@ -1,3 +1,72 @@
+// Persistent User Data Sync (Server user_data.json + localStorage mirror)
+const PERSISTENT_KEYS = [
+  'mail_read_keys',
+  'mail_replied_keys',
+  'mail_later_keys',
+  'address_book_contacts',
+  'mail_default_cc_list',
+  'mail_hide_read',
+  'mail_hide_replied',
+  'mail_hide_system_notice'
+];
+
+function savePersistentItem(key, value) {
+  try {
+    localStorage.setItem(key, value);
+  } catch (e) {
+    console.warn('localStorage.setItem failed:', e);
+  }
+  fetch('/api/user-data', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ [key]: value })
+  }).catch(err => console.warn('Failed to sync user data to server:', err));
+}
+
+async function initPersistentUserData() {
+  try {
+    const res = await fetch('/api/user-data');
+    if (!res.ok) return;
+    const serverData = await res.json();
+    const toMigrate = {};
+
+    PERSISTENT_KEYS.forEach(key => {
+      if (serverData[key] !== undefined && serverData[key] !== null) {
+        try {
+          localStorage.setItem(key, serverData[key]);
+        } catch (e) {}
+      } else {
+        const localVal = localStorage.getItem(key);
+        if (localVal !== null) {
+          toMigrate[key] = localVal;
+        }
+      }
+    });
+
+    if (Object.keys(toMigrate).length > 0) {
+      await fetch('/api/user-data', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(toMigrate)
+      });
+    }
+
+    // Refresh filter state variables from synced storage
+    isHideRead = localStorage.getItem('mail_hide_read') === 'true';
+    isHideReplied = localStorage.getItem('mail_hide_replied') === 'true';
+    isHideSystemNotice = localStorage.getItem('mail_hide_system_notice') !== 'false';
+
+    const btnHideRead = document.getElementById('btn-hide-read');
+    const btnHideReplied = document.getElementById('btn-hide-replied');
+    const btnHideSystemNotice = document.getElementById('btn-hide-system-notice');
+    if (btnHideRead) btnHideRead.classList.toggle('active', isHideRead);
+    if (btnHideReplied) btnHideReplied.classList.toggle('active', isHideReplied);
+    if (btnHideSystemNotice) btnHideSystemNotice.classList.toggle('active', isHideSystemNotice);
+  } catch (err) {
+    console.warn('Failed to initialize persistent user data:', err);
+  }
+}
+
 // State Management
 let selectedEmail = null;
 let emailsList = [];
@@ -136,14 +205,14 @@ function getAddressBookContacts() {
     { id: '1', alias: '김태영 (본인)', email: 'taeyoung@ilogen.com' }
   ];
   try {
-    localStorage.setItem('address_book_contacts', JSON.stringify(defaultContacts));
+    savePersistentItem('address_book_contacts', JSON.stringify(defaultContacts));
   } catch (e) {}
   return defaultContacts;
 }
 
 function saveAddressBookContacts(contacts) {
   try {
-    localStorage.setItem('address_book_contacts', JSON.stringify(contacts));
+    savePersistentItem('address_book_contacts', JSON.stringify(contacts));
   } catch (e) {
     console.warn('Failed to save address book', e);
   }
@@ -293,7 +362,8 @@ function closeAddressBookModal() {
 }
 
 // Initialize Icons & Apps
-document.addEventListener('DOMContentLoaded', () => {
+document.addEventListener('DOMContentLoaded', async () => {
+  await initPersistentUserData();
   lucide.createIcons();
   fetchEmails(false); // Auto fetch page 1 on load
   initSplitPane(); // Activate resizable splitter
@@ -537,7 +607,7 @@ document.addEventListener('DOMContentLoaded', () => {
       isHideRead = !isHideRead;
       btnHideRead.classList.toggle('active', isHideRead);
       try {
-        localStorage.setItem('mail_hide_read', isHideRead ? 'true' : 'false');
+        savePersistentItem('mail_hide_read', isHideRead ? 'true' : 'false');
       } catch (e) {
         console.warn('Failed to save mail_hide_read', e);
       }
@@ -552,7 +622,7 @@ document.addEventListener('DOMContentLoaded', () => {
       isHideReplied = !isHideReplied;
       btnHideReplied.classList.toggle('active', isHideReplied);
       try {
-        localStorage.setItem('mail_hide_replied', isHideReplied ? 'true' : 'false');
+        savePersistentItem('mail_hide_replied', isHideReplied ? 'true' : 'false');
       } catch (e) {
         console.warn('Failed to save mail_hide_replied', e);
       }
@@ -568,7 +638,7 @@ document.addEventListener('DOMContentLoaded', () => {
       isHideSystemNotice = !isHideSystemNotice;
       btnHideSystemNotice.classList.toggle('active', isHideSystemNotice);
       try {
-        localStorage.setItem('mail_hide_system_notice', isHideSystemNotice ? 'true' : 'false');
+        savePersistentItem('mail_hide_system_notice', isHideSystemNotice ? 'true' : 'false');
       } catch (e) {
         console.warn('Failed to save mail_hide_system_notice', e);
       }
@@ -711,7 +781,7 @@ document.addEventListener('DOMContentLoaded', () => {
       const list = inputDefaultCc.value.split(',').map(s => s.trim()).filter(Boolean);
       const cleaned = list.join(', ');
       try {
-        localStorage.setItem('mail_default_cc_list', cleaned);
+        savePersistentItem('mail_default_cc_list', cleaned);
         inputDefaultCc.value = cleaned;
         showToast(cleaned ? `기본 참조(CC)가 저장되었습니다: ${cleaned}` : '기본 참조(CC)가 비워졌습니다.', 'success');
       } catch (e) {
@@ -1021,7 +1091,7 @@ function toggleMailLater(email) {
     laterSet.delete(key);
   }
   try {
-    localStorage.setItem('mail_later_keys', JSON.stringify(Array.from(laterSet)));
+    savePersistentItem('mail_later_keys', JSON.stringify(Array.from(laterSet)));
   } catch (e) {
     console.warn('Failed to save later status to localStorage', e);
   }
@@ -1069,7 +1139,7 @@ function markMailAsRead(email) {
   if (!readSet.has(key)) {
     readSet.add(key);
     try {
-      localStorage.setItem('mail_read_keys', JSON.stringify(Array.from(readSet)));
+      savePersistentItem('mail_read_keys', JSON.stringify(Array.from(readSet)));
     } catch (e) {
       console.warn('Failed to save read status to localStorage', e);
     }
@@ -1093,7 +1163,7 @@ function markAllMailsAsRead() {
   });
 
   try {
-    localStorage.setItem('mail_read_keys', JSON.stringify(Array.from(readSet)));
+    savePersistentItem('mail_read_keys', JSON.stringify(Array.from(readSet)));
   } catch (e) {
     console.warn('Failed to save read status to localStorage', e);
   }
@@ -1124,7 +1194,7 @@ function markMailAsReplied(email) {
   if (!repliedSet.has(key)) {
     repliedSet.add(key);
     try {
-      localStorage.setItem('mail_replied_keys', JSON.stringify(Array.from(repliedSet)));
+      savePersistentItem('mail_replied_keys', JSON.stringify(Array.from(repliedSet)));
     } catch (e) {
       console.warn('Failed to save replied status to localStorage', e);
     }
