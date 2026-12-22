@@ -1831,6 +1831,7 @@ async function selectEmail(id) {
         <html>
           <head>
             <meta charset="utf-8">
+            <base target="_blank">
             <style>
               html {
                 margin: 0 !important;
@@ -1861,6 +1862,13 @@ async function selectEmail(id) {
         </html>
       `);
       iframeDoc.close();
+      // Force all links in email body to open in a new tab
+      if (iframeDoc.body) {
+        iframeDoc.querySelectorAll('a[href]').forEach(a => {
+          a.setAttribute('target', '_blank');
+          a.setAttribute('rel', 'noopener noreferrer');
+        });
+      }
     } else {
       if (mailDetailBodyEl) mailDetailBodyEl.classList.remove('has-html');
       mailBodyHtml.classList.add('hidden');
