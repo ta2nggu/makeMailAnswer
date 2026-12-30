@@ -122,6 +122,66 @@ const getPop3Config = () => {
 const fs = require('fs');
 const CACHE_FILE = path.join(__dirname, 'mail_cache.json');
 const USER_DATA_FILE = path.join(__dirname, 'user_data.json');
+const GUIDELINES_FILE = path.join(__dirname, 'ai_guidelines.md');
+
+function loadGuidelines() {
+  try {
+    if (fs.existsSync(GUIDELINES_FILE)) {
+      return fs.readFileSync(GUIDELINES_FILE, 'utf8');
+    }
+  } catch (err) {
+    console.error('Failed to load ai_guidelines.md:', err);
+  }
+  return '';
+}
+
+async function tuneGuidelinesInBackground(aiDraft, finalBody, subject) {
+  if (!genAI || !aiDraft || !finalBody) return;
+
+  // Strip quoted original message before comparing
+  const divider = '----- Original Message -----';
+  const cleanDraft = aiDraft.split(divider)[0].replace(/s+/g, ' ').trim();
+  const cleanFinal = finalBody.split(divider)[0].replace(/s+/g, ' ').trim();
+
+  if (!cleanDraft || !cleanFinal || cleanDraft === cleanFinal) return;
+
+  try {
+    const currentGuidelines = loadGuidelines();
+    const tuningPrompt = `당신은 사용자의 비즈니스 이메일 작성 스타일을 학습하여 AI 지침서(ai_guidelines.md)를 자동으로 개선하는 프롬프트 엔지니어입니다.
+
+아래는 사용자가 AI가 생성한 초안을 직접 수정하여 실제 발송한 내역입니다:
+[메일 제목]: ${subject || '(제목 없음)'}
+
+[AI가 생성한 초안]:
+${aiDraft.split(divider)[0].trim()}
+
+[사용자가 수정하여 실제 발송한 본문]:
+${finalBody.split(divider)[0].trim()}
+
+[현재 ai_guidelines.md 내용]:
+${currentGuidelines}
+
+지시사항:
+1. AI 초안과 최종 발송 본문의 차이점을 분석하여, 사용자가 선호하는 말투/어조, 표현 습관, 인사/맺음말 스타일, 피해야 할 표현(가드레일)을 파악하세요.
+2. 일회성 고유명사나 특정 업무 내용(날짜, 담당자명 등)은 규칙에 넣지 말고, 앞으로도 반복 적용할 수 있는 "일반화된 작성 스타일 및 가드레일 규칙"만 추출하세요.
+3. 기존 [현재 ai_guidelines.md 내용]의 구조(1. 기본 톤앤매너, 2. 금지 사항, 3. 사용자 선호 스타일)를 유지하면서, 새로운 인사이트를 반영해 깔끔한 마크다운 문서 전체를 출력하세요.
+4. 중복되는 규칙은 통합하고, 전체 길이가 너무 길어지지 않도록 핵심만 간결하게 정리하세요. 마크다운 코드블록(\`\`\`markdown 등)으로 감싸지 말고 순수 마크다운 본문만 반환하세요.`;
+
+    const result = await callGeminiWithFallback((model) => model.generateContent(tuningPrompt));
+    let updatedMd = result.response.text().trim();
+    if (updatedMd.startsWith('```markdown')) updatedMd = updatedMd.slice(11);
+    else if (updatedMd.startsWith('```')) updatedMd = updatedMd.slice(3);
+    if (updatedMd.endsWith('```')) updatedMd = updatedMd.slice(0, -3);
+    updatedMd = updatedMd.trim();
+
+    if (updatedMd && updatedMd.length > 50) {
+      fs.writeFileSync(GUIDELINES_FILE, updatedMd + '\n', 'utf8');
+      console.log('[Auto-Tune] ai_guidelines.md updated based on user edits.');
+    }
+  } catch (err) {
+    console.error('[Auto-Tune] Failed to tune ai_guidelines.md:', err.message);
+  }
+}
 
 function loadUserData() {
   try {
@@ -1109,6 +1169,11 @@ Instructions:
 `;
     }
 
+    const guidelinesText = loadGuidelines();
+    if (guidelinesText) {
+      prompt += `\n\n[User's Custom Guidelines & Guardrails (ai_guidelines.md - 반드시 준수)]\n${guidelinesText}\n`;
+    }
+
     const { contextBlock, referencedIds } = await resolveMentionedEmailsContext(
       `${replyGuide || ''} ${customPrompt || ''}`,
       originalEmail ? originalEmail.uniqueId : ''
@@ -1191,6 +1256,11 @@ Instructions:
 4. Fix all grammatical errors and polish into executive-level professional wording.
 5. Format the output in JSON format with keys "subject" and "body". Do not include markdown wraps (like \`\`\`json) in your raw response. Just return the JSON object directly.
 `;
+    }
+
+    const guidelinesText = loadGuidelines();
+    if (guidelinesText) {
+      prompt += `\n\n[User's Custom Guidelines & Guardrails (ai_guidelines.md - 반드시 준수)]\n${guidelinesText}\n`;
     }
 
     const { contextBlock, referencedIds } = await resolveMentionedEmailsContext(
@@ -1356,7 +1426,7 @@ ${keywords || '(특별히 지정된 키워드 없음. 대화 맥락에 따라 �
 
 // API: Send email (SMTP) - supports reply, new email, attachments, and clipboard inline images
 const handleSendEmail = async (req, res) => {
-  const { to, cc, subject, body, attachments, inlineImages } = req.body;
+  const { to, cc, subject, body, attachments, inlineImages, aiGeneratedDraft } = req.body;
 
   if (!to || !subject || !body) {
     return res.status(400).json({ error: 'Missing to, subject, or body fields.' });
@@ -1512,6 +1582,11 @@ const handleSendEmail = async (req, res) => {
       body,
       html: htmlBody
     });
+
+    // Auto-tune ai_guidelines.md in background if user edited the AI draft
+    if (aiGeneratedDraft) {
+      tuneGuidelinesInBackground(aiGeneratedDraft, body, subject);
+    }
 
     res.json({ success: true, messageId: info.messageId });
   } catch (error) {

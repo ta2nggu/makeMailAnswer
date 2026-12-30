@@ -90,6 +90,8 @@ let defaultEmailPromptTemplate = '';
 let defaultNewEmailPromptTemplate = '';
 let defaultMessengerPromptTemplate = '';
 let currentReplyMode = 'reply'; // 'reply' or 'reply-all'
+let lastReplyAiDraft = '';
+let lastComposeAiDraft = '';
 
 // Attachments & Inline Images State (for Reply & New Mail)
 let replyAttachments = []; // [{ filename, data, size, contentType }]
@@ -1596,6 +1598,7 @@ function updateHeaderSummaryBar(emailData) {
 function openNewMailCompose() {
   isComposingNewMail = true;
   selectedEmail = null;
+  lastComposeAiDraft = '';
 
   // Make sure we are in 'mail' mode
   if (currentMode !== 'mail') {
@@ -1730,6 +1733,7 @@ async function selectEmail(id) {
   document.getElementById('draft-cc').value = getDefaultCcList().join(', ');
   document.getElementById('draft-subject').value = '';
   document.getElementById('draft-body').value = '';
+  lastReplyAiDraft = '';
   clearReplyAttachments();
 
   // Reset Chat Panel
@@ -1952,6 +1956,7 @@ async function generateAIDraft() {
       const originalContent = (selectedEmail.text || '').trim();
       generatedBody += quoteHeader + originalContent;
     }
+    lastReplyAiDraft = generatedBody;
     document.getElementById('draft-body').value = generatedBody;
 
     // Enable draft panel
@@ -2078,7 +2083,8 @@ async function sendReplyEmail() {
         subject: subject,
         body: body,
         attachments: replyAttachments,
-        inlineImages: replyInlineImages
+        inlineImages: replyInlineImages,
+        aiGeneratedDraft: lastReplyAiDraft
       })
     });
 
@@ -2494,6 +2500,7 @@ async function generateNewMailAIDraft() {
     }
 
     document.getElementById('compose-subject').value = data.subject || subjectHint || '업무 관련 문의의 건';
+    lastComposeAiDraft = data.body || '';
     document.getElementById('compose-body').value = data.body || '';
 
     if (isCustomActive) {
@@ -2570,7 +2577,8 @@ async function sendNewMailEmail() {
         subject: subject,
         body: body,
         attachments: composeAttachments,
-        inlineImages: composeInlineImages
+        inlineImages: composeInlineImages,
+        aiGeneratedDraft: lastComposeAiDraft
       })
     });
 
